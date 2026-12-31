@@ -1,0 +1,19 @@
+# Deny unlisted files, including credentials, dumps and binaries.
+*
+!/.gitignore
+!/README.md
+!/CHANGELOG.md
+!/LICENSE
+!/VERSION
+!/requirements.txt
+!/build.py
+!/configure.py
+!/relay.py
+!/main.c
+!/menu.h
+!/history.h
+!/bark.h
+!/socket.h
+!/gsm.h
+!/user_settings.h
+!/partitions.csv
