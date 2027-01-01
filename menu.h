@@ -54,33 +54,49 @@ static long long epoch(int y,int m,int d,int h,int n,int sec,int zone){
  int a=y-1;
  return ((365LL*a+a/4-a/100+a/400+days[m-1]+(m>2&&y%4==0&&(y%100||y%400==0))+d)*24+h)*3600+n*60+sec-zone*900;
 }
-static long long stamp;
-static int decode(char*p,char*dest){
+typedef struct {
+ long long time;
+ uint64_t id;
+ int idx,ref,total,seq,coding,group;
+ char from[96],date[24],*body;
+} Part;
+static int decode(char*p,Part*out){
  unsigned char b[244]={0};int len=0;
  while(len<240&&isxdigit(p[0])&&isxdigit(p[1])){b[len++]=hx(p[0])*16+hx(p[1]);p+=2;}
  int i=1+b[0];if(i+3>len||(b[i]&3))return 0;
  int flags=b[i++],size=b[i++],type=b[i++],sz=(size+1)/2;
  if(size>32||i+sz+10>len)return 0;
- char sender[96]={0},body[760]={0},part[32]="";
+ char sender[96]={0},body[760]={0};
  if((type&112)==80)unpack(sender,b+i,0,size*4/7);
  else{char*q=sender;if((type&112)==16)*q++='+';for(int k=0;k<size;k++)*q++="0123456789*#abc?"[(b[i+k/2]>>((k&1)*4))&15];}
  i+=sz+1;int coding=b[i++];unsigned char*ts=b+i;i+=7;
- stamp=epoch(2000+swap(ts[0]),swap(ts[1]),swap(ts[2]),swap(ts[3]),swap(ts[4]),swap(ts[5]),(ts[6]&8?-1:1)*swap(ts[6]&247));
+ out->time=epoch(2000+swap(ts[0]),swap(ts[1]),swap(ts[2]),swap(ts[3]),swap(ts[4]),swap(ts[5]),(ts[6]&8?-1:1)*swap(ts[6]&247));
  int udl=b[i++];unsigned char*data=b+i;
  int h=(flags&64)?1+data[0]:0;if(i+h>len)return 0;
- if(h>=6&&data[1]==0&&data[2]==3)snprintf(part,sizeof part," [%u/%u]",data[5],data[4]);
- if(h>=7&&data[1]==8&&data[2]==4)snprintf(part,sizeof part," [%u/%u]",data[6],data[5]);
+ out->coding=coding;out->total=out->seq=1;
+ for(int j=1;j<h;){
+  if(j+2>h)return 0;
+  int kind=data[j++],size=data[j++];
+  if(j+size>h)return 0;
+  if((kind==0&&size==3)||(kind==8&&size==4)){
+   out->ref=kind==0?data[j]:65536+256*data[j]+data[j+1];
+   out->total=data[j+size-2];out->seq=data[j+size-1];
+   if(!out->seq||out->seq>out->total)return 0;
+  }
+  j+=size;
+ }
  if((coding&12)==8||(coding&240)==224){
-  if(i+udl>len)return 0;char*q=body;
+  if(h>udl||i+udl>len)return 0;char*q=body;
   for(int k=h;k+1<udl;k+=2){U c=data[k]*256+data[k+1];
    if(c>=0xd800&&c<=0xdbff&&k+3<udl){U d=data[k+2]*256+data[k+3];if(d>=0xdc00&&d<=0xdfff){c=65536+1024*(c-0xd800)+d-0xdc00;k+=2;}}
    q=utf(q,c);
   }*q=0;
  }else if(!(coding&12)){
-  if(udl>160||udl*7>(len-i)*8)return 0;
+  if(8*h>udl*7||udl>160||udl*7>(len-i)*8)return 0;
   unpack(body,data,(8*h+6)/7,udl);
  }else strcpy(body,"[binary]");
- snprintf(dest,960,"%02d-%02d %02d:%02d  %s%s  %s",swap(ts[1]),swap(ts[2]),swap(ts[3]),swap(ts[4]),sender,part,body);return 1;
+ snprintf(out->date,sizeof out->date,"%02d-%02d %02d:%02d",swap(ts[1]),swap(ts[2]),swap(ts[3]),swap(ts[4]));
+ strcpy(out->from,sender);out->body=strdup(body);return out->body!=NULL;
 }
 static void take(Mod*m){if(m==&two)xSemaphoreTake(lock,portMAX_DELAY);}
 static void give(Mod*m){if(m==&two)xSemaphoreGive(lock);}
@@ -93,20 +109,6 @@ static void status(Mod*m){
  int sms=has(m,"AT+CNMI?","CNMI: 2,1,")&&has(m,"AT+CMGF?","CMGF: 0");
  int ok=m==&one?allowed():guard()&&protect();give(m);
  put("SIM%d  %s  CSQ %d  SMS %d/%d %s  %s\r\n",slot(m),reg==1?"home":reg==5?"roaming":"unregistered",csq,used,total,sms?"PDU":"check CNMI",m==&one?(ok?"China Telecom 4G / ctnet":"check network"):(ok?"giffgaff / IMS only / autodial OFF":"WARNING: IMS-only unconfirmed"));
-}
-static void inbox(Mod*m){
- take(m);int ok=has(m,"AT+CMGF?","CMGF: 0")&&cmd(m,"AT+CMGL=4","\r\nOK\r\n",12000);
- char*list=ok?strdup(m->b):NULL;give(m);
- if(!list){put("SIM%d read failed\r\n",slot(m));return;}
- int count=0;char*p=list;
- while((p=strstr(p,"+CMGL:"))){
-  int idx,state;char text[960];p+=6;
-  if(sscanf(p," %d,%d",&idx,&state)!=2||state>1)continue;
-  char*q=strchr(p,'\n');if(!q)break;
-  count++;if(!decode(q+1,text))strcpy(text,"[unsupported PDU]");
-  if(put("SIM%d #%d  %s\r\n",slot(m),idx,text)<0)break;
- }
- free(list);if(!count)put("SIM%d empty\r\n",slot(m));
 }
 static int getln(char*s,int cap){
  int n=0,overflow=0;

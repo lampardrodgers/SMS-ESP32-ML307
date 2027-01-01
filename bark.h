@@ -41,10 +41,17 @@ static int https(const char*key,int sim,const char*msg){
   cJSON*j=cJSON_CreateObject();
   if(j&&cJSON_AddStringToObject(j,"device_key",key)&&cJSON_AddStringToObject(j,"title",sim==1?"SIM1 · 中国电信":sim==2?"SIM2 · giffgaff":"DoubleCard · 4G")&&cJSON_AddStringToObject(j,"body",msg)&&cJSON_AddStringToObject(j,"group","DoubleCard"))payload=cJSON_PrintUnformatted(j);
   cJSON_Delete(j);if(!payload)goto done;
-  int len=snprintf(buf,sizeof buf,"POST /push HTTP/1.1\r\nHost: api.day.app\r\nContent-Type: application/json\r\nContent-Length: %u\r\nConnection: close\r\n\r\n%s",(unsigned)strlen(payload),payload);
+  int len=snprintf(buf,sizeof buf,"POST /push HTTP/1.1\r\nHost: api.day.app\r\nContent-Type: application/json\r\nContent-Length: %u\r\nConnection: close\r\n\r\n",(unsigned)strlen(payload));
   if(len>=sizeof buf)goto done;
  }else strcpy(buf,"GET / HTTP/1.1\r\nHost: api.day.app\r\nConnection: close\r\n\r\n");
- for(int j=0,k=strlen(buf);j<k;){int a=mbedtls_ssl_write(&ssl,(unsigned char*)buf+j,k-j);if(a<=0)goto done;j+=a;}
+ for(int i=0;i<(payload?2:1);i++){
+  const char*src=i?payload:buf;
+  for(int j=0,k=strlen(src);j<k;){
+   int a=mbedtls_ssl_write(&ssl,(const unsigned char*)src+j,k-j>1024?1024:k-j);
+   if(a<=0)goto done;
+   j+=a;
+  }
+ }
  r=-7;
  for(int j=0;j<sizeof(buf)-1;){
   int a=mbedtls_ssl_read(&ssl,(unsigned char*)buf+j,sizeof(buf)-1-j);if(a<=0)break;
@@ -84,47 +91,114 @@ static int persist(Config*t){
  if(esp_flash_erase_region(NULL,a,4096)||esp_flash_write(NULL,t,a,sizeof v)||esp_flash_read(NULL,&v,a,sizeof v)||memcmp(&v,t,sizeof v))return 0;
  cfg=*t;return 1;
 }
-typedef struct {long long time;int sim,idx;char text[960];} Latest;
-static int scan(Mod*m,Latest*l,Config*baseline){
+typedef struct {long long time;int sim,idx;char*text;} Latest;
+
+static void displaySMS(int sim,int idx,char*text){
+ put("SIM%d #%d  ",sim,idx);
+ for(size_t left=strlen(text);left;){
+  int n=wolfSSH_stream_send(connection,(byte*)text,left>800?800:left);
+  if(n<=0)return;
+  text+=n;left-=n;
+ }
+ put("\r\n");
+}
+
+// Each scan covers one SIM. Match a reference only within a bounded time
+// window and never combine two different bodies for the same sequence.
+static void groupParts(Part*v,int n){
+ for(int i=0;i<n;i++){
+  Part*p=v+i;p->group=i;
+  if(p->total==1)continue;
+  long long best=3601;
+  for(int j=0;j<i;j++){
+   Part*q=v+j;
+   if(q->group!=j||p->total!=q->total||p->ref!=q->ref||
+      p->coding!=q->coding||strcmp(p->from,q->from))continue;
+   long long dt=llabs(p->time-q->time);
+   if(dt>=best)continue;
+   int conflict=0;
+   for(int k=j;k<i;k++)if(v[k].group==j&&v[k].seq==p->seq&&strcmp(v[k].body,p->body))conflict=1;
+   if(!conflict){p->group=j;best=dt;}
+  }
+ }
+}
+
+static int scan(Mod*m,Latest*l,Config*baseline,int show){
  take(m);int ok=has(m,"AT+CMGF?","CMGF: 0")&&has(m,"AT+CPMS?","+CPMS: \"SM\"")&&cmd(m,"AT+CMGL=4","\r\nOK\r\n",12000);
  char*list=ok?strdup(m->b):NULL;give(m);if(!list)return -10;
- int sim=slot(m),result=0;char*p=list;
+ Part*v=calloc(64,sizeof *v);
+ if(!v){free(list);return -10;}
+ int sim=slot(m),result=0,n=0;char*p=list;
  while((p=strstr(p,"+CMGL:"))){
-  int idx,state;char text[960];p+=6;
+  int idx,state;p+=6;
   if(sscanf(p," %d,%d",&idx,&state)!=2||state>1)continue;
-  char*q=strchr(p,'\n');if(!q||idx<1||idx>64){result=-11;break;}q++;
-  pushText=!l;int valid=decode(q,text);pushText=0;
-  if(l){
-   if(!valid){result=-12;continue;}
-   if(stamp>l->time||(stamp==l->time&&idx>l->idx)){l->time=stamp;l->idx=idx;l->sim=sim;strcpy(l->text,text);}
-   continue;
-  }
-  unsigned char hash[32];uint64_t id;
+  char*q=strchr(p,'\n');if(!q||idx<1||idx>64||n>=64){result=-11;break;}q++;
+  unsigned char hash[32];
   if(!*q||wc_Sha256Hash((byte*)q,strcspn(q,"\r\n"),hash)){result=-13;break;}
-  memcpy(&id,hash,8);
-  if(baseline){baseline->seen[sim-1][idx-1]=id;continue;}
-  if(cfg.seen[sim-1][idx-1]==id)continue;
-  if(!valid){result=-12;continue;}
-  result=https(cfg.key,sim,text);
-  if(result==200){
-   Config next=cfg;next.seen[sim-1][idx-1]=id;
-   if(!persist(&next))result=-14;
-  }
-  break;
+  Part*t=v+n;t->idx=idx;memcpy(&t->id,hash,8);
+  if(baseline){baseline->seen[sim-1][idx-1]=t->id;continue;}
+  pushText=!show&&!l;int valid=decode(q,t);pushText=0;
+  if(!valid){result=-12;memset(t,0,sizeof *t);continue;}
+  n++;
  }
- free(list);return result;
+ free(list);
+ groupParts(v,n);
+ for(int i=0;i<n;i++){
+  Part*root=v+i;
+  if(root->group!=i)continue;
+  Part*order[256]={0},*newest=root;
+  int count=0,seen=0;size_t size=180;
+  for(int j=i;j<n;j++)if(v[j].group==i){
+   Part*t=v+j;
+   if(!order[t->seq]){order[t->seq]=t;count++;size+=strlen(t->body);}
+   if(t->time>newest->time||(t->time==newest->time&&t->idx>newest->idx))newest=t;
+   if(cfg.seen[sim-1][t->idx-1]==t->id)seen=1;
+  }
+  // Wait for all segments. A previous delivery or binding baseline
+  // suppresses replay, including messages sent by older firmware.
+  if(!show&&!l&&(seen||count!=root->total))continue;
+  if(l&&(newest->time<l->time||(newest->time==l->time&&newest->idx<=l->idx)))continue;
+  char*text=malloc(size);if(!text){result=-10;break;}
+  Part*first=order[1]?order[1]:root;
+  char incomplete[40]="";
+  if(count<root->total)snprintf(incomplete,sizeof incomplete," [incomplete %d/%d]",count,root->total);
+  int used=snprintf(text,size,"%s  %s%s  ",first->date,first->from,incomplete);
+  for(int k=1;k<=root->total;k++)if(order[k]){
+   size_t len=strlen(order[k]->body);memcpy(text+used,order[k]->body,len);used+=len;
+  }
+  text[used]=0;
+  if(l){
+   free(l->text);l->text=text;l->time=newest->time;l->idx=newest->idx;l->sim=sim;
+  }else if(show){
+   displaySMS(sim,first->idx,text);free(text);
+  }else{
+   result=https(cfg.key,sim,text);free(text);
+   if(result==200){
+    Config next=cfg;
+    for(int j=i;j<n;j++)if(v[j].group==i)next.seen[sim-1][v[j].idx-1]=v[j].id;
+    if(!persist(&next))result=-14;
+   }
+   break;
+  }
+ }
+ if(show&&!n&&!result)put("SIM%d empty\r\n",sim);
+ for(int i=0;i<n;i++)free(v[i].body);
+ free(v);return result;
+}
+static void inbox(Mod*m){
+ if(scan(m,NULL,NULL,1))put("SIM%d incomplete scan\r\n",slot(m));
 }
 static void latest(int filter){
- Latest l={0};int a=filter==2?0:scan(&one,&l,NULL),b=filter==1?0:scan(&two,&l,NULL);
+ Latest l={0};int a=filter==2?0:scan(&one,&l,NULL,0),b=filter==1?0:scan(&two,&l,NULL,0);
  if(a||b)put("Incomplete scan SIM1=%d SIM2=%d\r\n",a,b);
- if(l.sim)put("SIM%d #%d  %s\r\n",l.sim,l.idx,l.text);
+ if(l.sim){displaySMS(l.sim,l.idx,l.text);free(l.text);}
  else if(!a&&!b)history(filter,2);
 }
 static void tick(void){
  static int next;
  if(!cfg.key[0]||blocked||now()<due)return;
  int which=next;next^=1;
- int r=scan(which?&two:&one,NULL,NULL);
+ int r=scan(which?&two:&one,NULL,NULL,0);
  scanState[which]=(r<=-10&&r>=-14)?r:0;
  if(r&&!scanState[which])last=r;
  due=now()+(r<0||r>200?15000:2600);
@@ -150,7 +224,7 @@ static void barkcmd(char*s){
     t.key[i++]=c;
    }
    put("\r\n");
-   if(invalid||i<10||blocked||scan(&one,NULL,&t)||scan(&two,NULL,&t)){put("binding precheck failed\r\n");return;}
+   if(invalid||i<10||blocked||scan(&one,NULL,&t,0)||scan(&two,NULL,&t,0)){put("binding precheck failed\r\n");return;}
   }else if(!cfg.key[0]){put("Bark OFF\r\n");return;}
   last=https(bind?t.key:cfg.key,0,"板载推送测试 · 中国电信 4G");
   if(bind&&last==200){if(persist(&t))put("BARK_BOUND\r\n");else put("save failed\r\n");}
